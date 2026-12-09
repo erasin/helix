@@ -32,10 +32,10 @@ pub struct DiffProviderRegistry {
 impl DiffProviderRegistry {
     /// Get the given file from the VCS. This provides the unedited document as a "base"
     /// for a diff to be created.
-    pub fn get_diff_base(&self, file: &Path) -> Option<Vec<u8>> {
+    pub fn get_diff_base(&self, file: &Path, trust_full: bool) -> Option<Vec<u8>> {
         self.providers
             .iter()
-            .find_map(|provider| match provider.get_diff_base(file) {
+            .find_map(|provider| match provider.get_diff_base(file, trust_full) {
                 Ok(res) => Some(res),
                 Err(err) => {
                     log::debug!("{err:#?}");
@@ -46,17 +46,21 @@ impl DiffProviderRegistry {
     }
 
     /// Get the current name of the current [HEAD](https://stackoverflow.com/questions/2304087/what-is-head-in-git).
-    pub fn get_current_head_name(&self, file: &Path) -> Option<Arc<ArcSwap<Box<str>>>> {
-        self.providers
-            .iter()
-            .find_map(|provider| match provider.get_current_head_name(file) {
+    pub fn get_current_head_name(
+        &self,
+        file: &Path,
+        trust_full: bool,
+    ) -> Option<Arc<ArcSwap<Box<str>>>> {
+        self.providers.iter().find_map(|provider| {
+            match provider.get_current_head_name(file, trust_full) {
                 Ok(res) => Some(res),
                 Err(err) => {
                     log::debug!("{err:#?}");
                     log::debug!("failed to obtain current head name for {}", file.display());
                     None
                 }
-            })
+            }
+        })
     }
 
     pub fn needs_reload(&self, fs_event: &helix_core::file_watcher::Event) -> bool {
@@ -77,11 +81,11 @@ impl DiffProviderRegistry {
 
     /// Synchronously collect all changed files in the given directory.
     /// Returns a map from file path to `FileChange`.
-    pub fn changed_files_sync(&self, cwd: &Path) -> HashMap<PathBuf, FileChange> {
+    pub fn changed_files_sync(&self, cwd: &Path, trust_full: bool) -> HashMap<PathBuf, FileChange> {
         let result = std::cell::RefCell::new(HashMap::new());
         for provider in &self.providers {
             if provider
-                .for_each_changed_file(cwd, |change: Result<FileChange>| {
+                .for_each_changed_file(cwd, trust_full, |change: Result<FileChange>| {
                     if let Ok(change) = change {
                         result
                             .borrow_mut()
@@ -103,13 +107,14 @@ impl DiffProviderRegistry {
     pub fn for_each_changed_file(
         self,
         cwd: PathBuf,
+        trust_full: bool,
         f: impl Fn(Result<FileChange>) -> bool + Send + 'static,
     ) {
         tokio::task::spawn_blocking(move || {
             if self
                 .providers
                 .iter()
-                .find_map(|provider| provider.for_each_changed_file(&cwd, &f).ok())
+                .find_map(|provider| provider.for_each_changed_file(&cwd, trust_full, &f).ok())
                 .is_none()
             {
                 f(Err(anyhow!("no diff provider returns success")));
@@ -169,18 +174,22 @@ impl DiffProvider {
         }
     }
 
-    fn get_diff_base(&self, file: &Path) -> Result<Vec<u8>> {
+    fn get_diff_base(&self, file: &Path, trust_full: bool) -> Result<Vec<u8>> {
         match self {
             #[cfg(feature = "git")]
-            Self::Git => git::get_diff_base(file),
+            Self::Git => git::get_diff_base(file, trust_full),
             Self::None => bail!("No diff support compiled in"),
         }
     }
 
-    fn get_current_head_name(&self, file: &Path) -> Result<Arc<ArcSwap<Box<str>>>> {
+    fn get_current_head_name(
+        &self,
+        file: &Path,
+        trust_full: bool,
+    ) -> Result<Arc<ArcSwap<Box<str>>>> {
         match self {
             #[cfg(feature = "git")]
-            Self::Git => git::get_current_head_name(file),
+            Self::Git => git::get_current_head_name(file, trust_full),
             Self::None => bail!("No diff support compiled in"),
         }
     }
@@ -188,11 +197,12 @@ impl DiffProvider {
     fn for_each_changed_file(
         &self,
         cwd: &Path,
+        trust_full: bool,
         f: impl Fn(Result<FileChange>) -> bool,
     ) -> Result<()> {
         match self {
             #[cfg(feature = "git")]
-            Self::Git => git::for_each_changed_file(cwd, f),
+            Self::Git => git::for_each_changed_file(cwd, trust_full, f),
             Self::None => bail!("No diff support compiled in"),
         }
     }

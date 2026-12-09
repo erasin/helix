@@ -399,17 +399,30 @@ impl Explorer {
     }
 
     fn refresh_vcs_status(&mut self, cx: &Context) {
+        let trust_full = self.trust_full(cx.editor);
         self.vcs_status = cx
             .editor
             .diff_providers
-            .changed_files_sync(&self.state.current_root);
+            .changed_files_sync(&self.state.current_root, trust_full);
     }
 
     /// Refresh VCS status using only &Editor (for contexts without full Context).
     pub(crate) fn refresh_vcs_status_from_editor(&mut self, editor: &Editor) {
+        let trust_full = self.trust_full(editor);
         self.vcs_status = editor
             .diff_providers
-            .changed_files_sync(&self.state.current_root);
+            .changed_files_sync(&self.state.current_root, trust_full);
+    }
+
+    /// Whether the workspace is trusted enough for git to honor repository-local configuration.
+    fn trust_full(&self, editor: &Editor) -> bool {
+        editor
+            .workspace_trust
+            .query(
+                &self.state.current_root,
+                helix_loader::workspace_trust::TrustQuery::Git,
+            )
+            .is_trusted()
     }
 
     fn render_tree(

@@ -12,14 +12,15 @@ use crate::{
     register::Registers,
     theme::{self, Theme},
     tree::{self, Tree},
+    view::Jump,
     Document, DocumentId, View, ViewId,
 };
 use helix_event::dispatch;
-use helix_loader::workspace_trust::TrustStatus;
+use helix_loader::workspace_trust::{ImplicitTrustLevel, TrustQuery, WorkspaceTrust};
 use helix_vcs::DiffProviderRegistry;
 
 use futures_util::stream::select_all::SelectAll;
-use futures_util::{future, StreamExt};
+use futures_util::StreamExt;
 use helix_lsp::{Call, LanguageServerId};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
@@ -500,10 +501,62 @@ pub struct Config {
     /// Whether to enable Kitty Keyboard Protocol
     pub kitty_keyboard_protocol: KittyKeyboardProtocolConfig,
     pub buffer_picker: BufferPickerConfig,
-    /// Whether to implicitly trust every workspace or not
-    pub insecure: bool,
     pub auto_reload: AutoReloadConfig,
     pub file_watcher: file_watcher::Config,
+    /// Workspace-trust configuration.
+    pub workspace_trust: WorkspaceTrustConfig,
+}
+
+/// User-facing configuration for `[editor.workspace-trust]`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct WorkspaceTrustConfig {
+    /// What to trust implicitly without an explicit grant.
+    pub level: ImplicitTrustLevel,
+    /// Whether opening a file in an untrusted workspace surfaces the trust modal. The statusline
+    /// `[⚠]` indicator is always shown either way; disabling the prompt is for users who would
+    /// rather act explicitly via `:workspace-trust` than be interrupted. Defaults to `true`.
+    pub prompt: bool,
+    /// Glob patterns whose matching workspaces are implicitly trusted.
+    pub trusted: Vec<String>,
+}
+
+impl Default for WorkspaceTrustConfig {
+    fn default() -> Self {
+        Self {
+            level: ImplicitTrustLevel::default(),
+            prompt: true,
+            trusted: Vec::new(),
+        }
+    }
+}
+
+impl From<&WorkspaceTrustConfig> for helix_loader::workspace_trust::Config {
+    fn from(v: &WorkspaceTrustConfig) -> Self {
+        Self {
+            level: v.level,
+            prompt: v.prompt,
+            trusted_globs: helix_loader::workspace_trust::build_trusted_globs(&v.trusted),
+        }
+    }
+}
+
+impl Config {
+    pub fn code_action_hint(&self) -> bool {
+        self.gutters.layout.contains(&GutterType::CodeActionHint)
+            || self
+                .statusline
+                .left
+                .contains(&StatusLineElement::CodeActionHint)
+            || self
+                .statusline
+                .center
+                .contains(&StatusLineElement::CodeActionHint)
+            || self
+                .statusline
+                .right
+                .contains(&StatusLineElement::CodeActionHint)
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, Clone, Copy)]
@@ -835,6 +888,9 @@ pub enum StatusLineElement {
 
     /// Word Count
     WordCount,
+
+    /// Indicator for when code actions are available
+    CodeActionHint,
 }
 
 impl Display for StatusLineElement {
@@ -865,6 +921,7 @@ impl Display for StatusLineElement {
             Register => "register",
             CurrentWorkingDirectory => "current-working-directory",
             WordCount => "word-count",
+            CodeActionHint => "code-action-hint",
         };
         write!(f, "{element}")
     }
@@ -971,6 +1028,8 @@ pub enum GutterType {
     Spacer,
     /// Highlight local changes
     Diff,
+    /// Indicator for when code actions are available
+    CodeActionHint,
 }
 
 impl std::str::FromStr for GutterType {
@@ -982,6 +1041,7 @@ impl std::str::FromStr for GutterType {
             "spacer" => Ok(Self::Spacer),
             "line-numbers" => Ok(Self::LineNumbers),
             "diff" => Ok(Self::Diff),
+            "code-action-hint" => Ok(Self::CodeActionHint),
             _ => anyhow::bail!(
                 "Gutter type can only be `diagnostics`, `spacer`, `line-numbers` or `diff`."
             ),
@@ -1278,9 +1338,9 @@ impl Default for Config {
             rainbow_brackets: false,
             kitty_keyboard_protocol: Default::default(),
             buffer_picker: BufferPickerConfig::default(),
-            insecure: false,
             file_watcher: file_watcher::Config::default(),
             auto_reload: AutoReloadConfig::default(),
+            workspace_trust: WorkspaceTrustConfig::default(),
         }
     }
 }
@@ -1384,6 +1444,7 @@ pub struct Editor {
     pub mouse_down_range: Option<Range>,
     pub cursor_cache: CursorCache,
     pub file_watcher: Watcher,
+    pub workspace_trust: WorkspaceTrust,
 }
 
 pub type Motion = Box<dyn Fn(&mut Editor)>;
@@ -1469,6 +1530,7 @@ impl Editor {
         syn_loader: Arc<ArcSwap<syntax::Loader>>,
         config: Arc<dyn DynAccess<Config>>,
         handlers: Handlers,
+        workspace_trust: WorkspaceTrust,
     ) -> Self {
         let language_servers = helix_lsp::Registry::new(syn_loader.clone());
         let conf = config.load();
@@ -1529,6 +1591,7 @@ impl Editor {
             cursor_cache: CursorCache::default(),
             file_watcher,
             dir_stack: VecDeque::with_capacity(DIR_STACK_CAP),
+            workspace_trust,
         }
     }
 
@@ -1708,7 +1771,9 @@ impl Editor {
             let Some(request) = language_server.will_rename(old_path, &new_path, is_dir) else {
                 continue;
             };
-            let edit = match helix_lsp::block_on(request) {
+            // This blocks the main tokio task, so run it outside the cooperative budget. Once the
+            // budget is spent, the reply and the timeout would both stay pending forever.
+            let edit = match helix_lsp::block_on(tokio::task::unconstrained(request)) {
                 Ok(edit) => edit.unwrap_or_default(),
                 Err(err) => {
                     log::error!("invalid willRename response: {err:?}");
@@ -1762,7 +1827,7 @@ impl Editor {
             let Some(request) = language_server.will_create(&path, is_dir) else {
                 continue;
             };
-            let edit = match helix_lsp::block_on(request) {
+            let edit = match helix_lsp::block_on(tokio::task::unconstrained(request)) {
                 Ok(edit) => edit.unwrap_or_default(),
                 Err(err) => {
                     log::error!("invalid willCreate response: {err:?}");
@@ -1808,7 +1873,7 @@ impl Editor {
             let Some(request) = language_server.will_delete(&path, is_dir) else {
                 continue;
             };
-            let edit = match helix_lsp::block_on(request) {
+            let edit = match helix_lsp::block_on(tokio::task::unconstrained(request)) {
                 Ok(edit) => edit.unwrap_or_default(),
                 Err(err) => {
                     log::error!("invalid willDelete response: {err:?}");
@@ -1894,14 +1959,11 @@ impl Editor {
         let config = doc.config.load();
         let root_dirs = &config.workspace_lsp_roots;
 
-        if let TrustStatus::Untrusted =
-            helix_loader::workspace_trust::quick_query_workspace(self.config.load().insecure)
-        {
-            self.set_status(
-                "Current workspace is not trusted. Run `:workspace-trust` to enable all features.",
-            );
+        let workspace = doc.workspace_root();
+        let trust = self.workspace_trust.query(workspace, TrustQuery::Lsp);
+        if !trust.is_trusted() {
             return;
-        };
+        }
 
         // store only successfully started language servers
         let language_servers = lang.as_ref().map_or_else(HashMap::default, |language| {
@@ -1983,7 +2045,6 @@ impl Editor {
 
         for (view, _) in self.tree.views_mut() {
             let doc = doc_mut!(self, &view.doc);
-            view.sync_changes(doc);
             view.gutters = config.gutters.clone();
             view.ensure_cursor_in_view(doc, config.scrolloff)
         }
@@ -1997,7 +2058,6 @@ impl Editor {
         let doc = doc_mut!(self, &doc_id);
 
         doc.ensure_view_init(view.id);
-        view.sync_changes(doc);
         doc.mark_as_focused();
 
         view.ensure_cursor_in_view(doc, scrolloff)
@@ -2049,8 +2109,7 @@ impl Editor {
                         view.remove_document(&id);
                     }
                 } else {
-                    let jump = (view.doc, doc.selection(view.id).clone());
-                    view.push_jump(doc, jump);
+                    view.push_jump(doc);
                     // Set last accessed doc if it is a different document
                     if doc.id != id {
                         view.add_to_history(view.doc);
@@ -2187,10 +2246,16 @@ impl Editor {
                 Editor::doc_diagnostics(&self.language_servers, &self.diagnostics, &doc);
             doc.replace_diagnostics(diagnostics, &[], None);
 
-            if let Some(diff_base) = self.diff_providers.get_diff_base(&path) {
+            let trust_full = self
+                .workspace_trust
+                .query(doc.workspace_root(), TrustQuery::Git)
+                .is_trusted();
+            if let Some(diff_base) = self.diff_providers.get_diff_base(&path, trust_full) {
                 doc.set_diff_base(diff_base);
             }
-            doc.set_version_control_head(self.diff_providers.get_current_head_name(&path));
+            doc.set_version_control_head(
+                self.diff_providers.get_current_head_name(&path, trust_full),
+            );
 
             let id = self.new_document(doc);
             self.launch_language_servers(id);
@@ -2352,11 +2417,6 @@ impl Editor {
         let (view, doc) = current!(self);
         doc.append_changes_to_history(view);
         self.ensure_cursor_in_view(view_id);
-        // Update jumplist selections with new document changes.
-        for (view, _focused) in self.tree.views_mut() {
-            let doc = doc_mut!(self, &view.doc);
-            view.sync_changes(doc);
-        }
 
         let prev_id = std::mem::replace(&mut self.tree.focus, view_id);
         doc_mut!(self).mark_as_focused();
@@ -2503,10 +2563,7 @@ impl Editor {
 
     /// Closes language servers with timeout. The default timeout is 10000 ms, use
     /// `timeout` parameter to override this.
-    pub async fn close_language_servers(
-        &self,
-        timeout: Option<u64>,
-    ) -> Result<(), tokio::time::error::Elapsed> {
+    pub async fn close_language_servers(&self, timeout: Option<u64>) {
         // Remove all language servers from the file event handler.
         // Note: this is non-blocking.
         for client in self.language_servers.iter_clients() {
@@ -2515,16 +2572,24 @@ impl Editor {
                 .remove_client(client.id());
         }
 
-        tokio::time::timeout(
-            Duration::from_millis(timeout.unwrap_or(3000)),
-            future::join_all(
-                self.language_servers
-                    .iter_clients()
-                    .map(|client| client.force_shutdown()),
-            ),
-        )
-        .await
-        .map(|_| ())
+        // Enqueue shutdown+exit for every server (non-blocking fire-and-forget).
+        for client in self.language_servers.iter_clients() {
+            client.force_shutdown();
+        }
+
+        // Wait until shutdown+exit have actually been written to each server's stdin
+        // before the runtime (and the pipes) are torn down, so well-behaved servers
+        // can act on `exit` before kill_on_drop reaps them. This waits only on our
+        // own outbound write -- not on any server response -- so a slow server (e.g.
+        // gopls flushing logs) doesn't delay it. Capped so a wedged write can't hang
+        // the quit.
+        let cap = Duration::from_millis(timeout.unwrap_or(1000));
+        let _ = tokio::time::timeout(cap, async {
+            for client in self.language_servers.iter_clients() {
+                client.wait_shutdown_flushed().await;
+            }
+        })
+        .await;
     }
 
     pub async fn wait_event(&mut self) -> EditorEvent {
@@ -2624,24 +2689,15 @@ impl Editor {
         self.debug_adapters.current_stack_frame()
     }
 
-    /// Returns the id of a view that this doc contains a selection for,
-    /// making sure it is synced with the current changes
-    /// if possible or there are no selections returns current_view
-    /// otherwise uses an arbitrary view
+    /// Returns the id of a view that this doc contains a selection for, preferring the current
+    /// view. If there are no selections the current view is initialized for the doc.
     pub fn get_synced_view_id(&mut self, id: DocumentId) -> ViewId {
         let current_view = view_mut!(self);
         let doc = self.documents.get_mut(&id).unwrap();
         if doc.selections().contains_key(&current_view.id) {
-            // only need to sync current view if this is not the current doc
-            if current_view.doc != id {
-                current_view.sync_changes(doc);
-            }
             current_view.id
         } else if let Some(view_id) = doc.selections().keys().next() {
-            let view_id = *view_id;
-            let view = self.tree.get_mut(view_id);
-            view.sync_changes(doc);
-            view_id
+            *view_id
         } else {
             doc.ensure_view_init(current_view.id);
             current_view.id
@@ -2659,34 +2715,26 @@ impl Editor {
     }
 
     pub fn jump_forward(&mut self, view_id: ViewId, count: usize) {
-        if let Some((doc_id, selection)) = view_mut!(self, view_id).jumps.forward(count).cloned() {
-            self.jump_to(view_id, doc_id, selection);
+        if let Some(jump) = view_mut!(self, view_id).jumps.forward(count).cloned() {
+            self.jump_to(view_id, jump);
         }
     }
 
     pub fn jump_backward(&mut self, view_id: ViewId, count: usize) {
         let view = view_mut!(self, view_id);
         let doc = doc_mut!(self, &view.doc);
-        // `backward` may push the current selection (valid at the document's
-        // current revision) onto the jumplist. Sync first so the view's
-        // `doc_revisions` matches, otherwise that entry would be left ahead of
-        // it and a later sync would map it out of bounds.
-        view.sync_changes(doc);
-        if let Some((doc_id, selection)) = view.jumps.backward(view_id, doc, count).cloned() {
-            self.jump_to(view_id, doc_id, selection);
+        // `backward` may add the current selection, which refers to the current revision.
+        doc.append_changes_to_history(view);
+        if let Some(jump) = view.jumps.backward(view_id, doc, count).cloned() {
+            self.jump_to(view_id, jump);
         }
     }
 
-    fn jump_to(&mut self, view_id: ViewId, dest_doc_id: DocumentId, mut selection: Selection) {
-        let view = view_mut!(self, view_id);
-        let old_doc_id = view.doc;
-        if old_doc_id != dest_doc_id {
-            let new_doc = doc_mut!(self, &dest_doc_id);
-            if let Some(transaction) = view.changes_to_sync(new_doc) {
-                let text = new_doc.text().slice(..);
-                selection = selection.map(transaction.changes()).ensure_invariants(text);
-            }
-            self.replace_document_in_view(view_id, dest_doc_id);
+    fn jump_to(&mut self, view_id: ViewId, jump: Jump) {
+        let selection = jump.selection(doc!(self, &jump.doc_id));
+        let old_doc_id = view!(self, view_id).doc;
+        if old_doc_id != jump.doc_id {
+            self.replace_document_in_view(view_id, jump.doc_id);
             dispatch(DocumentFocusLost {
                 editor: self,
                 doc: old_doc_id,

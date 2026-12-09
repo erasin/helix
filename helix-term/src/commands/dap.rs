@@ -119,6 +119,17 @@ pub fn dap_start_impl(
     socket: Option<std::net::SocketAddr>,
     params: Option<Vec<std::borrow::Cow<str>>>,
 ) -> Result<(), anyhow::Error> {
+    // Refuse to spawn a debug adapter in workspace trust restricted mode.
+    let workspace = doc!(cx.editor).workspace_root().to_path_buf();
+    if !cx
+        .editor
+        .workspace_trust
+        .query(&workspace, helix_loader::workspace_trust::TrustQuery::Dap)
+        .is_trusted()
+    {
+        bail!("Workspace is not trusted. Run `:workspace-trust` to enable the debug adapter.");
+    }
+
     let doc = doc!(cx.editor);
     let config = doc
         .language_config()
@@ -738,11 +749,12 @@ pub fn dap_switch_stack_frame(cx: &mut Context) {
         }
     };
 
-    let frames = debugger.stack_frames[&thread_id]
-        .iter()
-        .cloned()
-        .enumerate()
-        .collect::<Vec<_>>();
+    let Some(frames) = debugger.stack_frames.get(&thread_id) else {
+        cx.editor
+            .set_error(format!("No stack frames for thread {thread_id}"));
+        return;
+    };
+    let frames = frames.iter().cloned().enumerate().collect::<Vec<_>>();
     let thread_state = debugger
         .thread_states
         .get(&thread_id)

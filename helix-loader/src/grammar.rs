@@ -72,6 +72,11 @@ pub fn get_language(name: &str) -> Result<Option<Grammar>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn get_language(name: &str) -> Result<Option<Grammar>> {
+    // A name with path components would load a library from outside the runtime directories.
+    if Path::new(name).file_name() != Some(name.as_ref()) {
+        bail!("invalid grammar name {name:?}");
+    }
+
     let mut rel_library_path = PathBuf::new().join("grammars").join(name);
     rel_library_path.set_extension(DYLIB_EXTENSION);
     let library_path = crate::runtime_file(&rel_library_path);
@@ -86,6 +91,26 @@ pub fn get_language(name: &str) -> Result<Option<Grammar>> {
 fn ensure_git_is_available() -> Result<()> {
     helix_stdx::env::which("git")?;
     Ok(())
+}
+
+/// Print a notice if the current workspace has a `.helix/languages.toml` that we *would* have
+/// merged but the workspace-trust gate is keeping us from.
+fn warn_if_workspace_languages_skipped(trust: &crate::workspace_trust::WorkspaceTrust) {
+    let workspace_languages = crate::workspace_lang_config_file();
+    if !workspace_languages.exists() {
+        return;
+    }
+    if trust
+        .query_current(crate::workspace_trust::TrustQuery::LocalConfig)
+        .is_trusted()
+    {
+        return;
+    }
+    println!(
+        "Note: workspace `{}` was skipped because the workspace is not trusted. Run \
+         `:workspace-trust` from an interactive helix session in this workspace to opt in.",
+        workspace_languages.display(),
+    );
 }
 
 pub fn fetch_grammars(strict: bool) -> Result<()> {
@@ -226,7 +251,14 @@ pub fn build_grammars(target: Option<String>, strict: bool) -> Result<()> {
 // merged. The `grammar_selection` key of the config is then used to filter
 // down all grammars into a subset of the user's choosing.
 fn get_grammar_configs() -> Result<Vec<GrammarConfiguration>> {
-    let config: Configuration = crate::config::user_lang_config(false)
+    // `--grammar fetch/build` clones grammar sources from URLs in `languages.toml` and compiles
+    // them into `.so` files helix later loads at runtime. If we let workspace
+    // `.helix/languages.toml` in through `fully_trusted`, a malicious workspace could inject a
+    // grammar with an attacker-controlled git source — running grammar build in that
+    // directory would clone and compile attacker code
+    let trust = crate::workspace_trust::WorkspaceTrust::new(Default::default());
+    warn_if_workspace_languages_skipped(&trust);
+    let config: Configuration = crate::config::user_lang_config(&trust)
         .context("Could not parse languages.toml")?
         .try_into()?;
 
@@ -248,7 +280,12 @@ fn get_grammar_configs() -> Result<Vec<GrammarConfiguration>> {
 }
 
 pub fn get_grammar_names() -> Result<Option<HashSet<String>>> {
-    let config: Configuration = crate::config::user_lang_config(false)
+    // See `get_grammar_configs`, same threat: workspace-local
+    // `languages.toml` must not influence the grammar set without
+    // explicit on-disk trust.
+    let trust = crate::workspace_trust::WorkspaceTrust::new(Default::default());
+    warn_if_workspace_languages_skipped(&trust);
+    let config: Configuration = crate::config::user_lang_config(&trust)
         .context("Could not parse languages.toml")?
         .try_into()?;
 
@@ -445,6 +482,11 @@ where
 {
     let output = Command::new("git")
         .args(args)
+        // `GIT_TERMINAL_PROMPT`:
+        //      If this Boolean environment variable is set to false, git will
+        //      not prompt on the terminal (e.g., when asking for HTTP authentication).
+        // https://git-scm.com/docs/git.html#Documentation/git.txt-GITTERMINALPROMPT
+        .env("GIT_TERMINAL_PROMPT", "0")
         .current_dir(repository_dir)
         .output()?;
 

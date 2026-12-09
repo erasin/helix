@@ -184,6 +184,13 @@ fn handle_document_change(
     };
 
     let scrolloff = editor.config().scrolloff;
+    let trust_full = editor
+        .workspace_trust
+        .query(
+            &helix_loader::find_workspace().0,
+            helix_loader::workspace_trust::TrustQuery::Git,
+        )
+        .is_trusted();
     let doc = doc_mut!(editor, &doc_id);
 
     let Some(path) = doc.path().map(|p| p.to_path_buf()) else {
@@ -216,7 +223,7 @@ fn handle_document_change(
         }
     } else {
         let view = view_mut!(editor, target_view_id);
-        match doc.reload(view, &editor.diff_providers) {
+        match doc.reload(view, &editor.diff_providers, trust_full) {
             Ok(_) => {
                 view.ensure_cursor_in_view(doc, scrolloff);
                 let msg = format!(
@@ -239,11 +246,18 @@ fn handle_document_change(
 
 /// Reload VCS diffs for all documents and refresh explorer VCS status indicators.
 fn reload_vcs_diffs(editor: &mut Editor, compositor: &mut Compositor) {
+    let trust_full = editor
+        .workspace_trust
+        .query(
+            &helix_loader::find_workspace().0,
+            helix_loader::workspace_trust::TrustQuery::Git,
+        )
+        .is_trusted();
     for doc in editor.documents.values_mut() {
         let Some(path) = doc.path() else {
             continue;
         };
-        match editor.diff_providers.get_diff_base(path) {
+        match editor.diff_providers.get_diff_base(path, trust_full) {
             Some(diff_base) => doc.set_diff_base(diff_base),
             None => doc.diff_handle = None,
         }
@@ -298,9 +312,17 @@ fn prompt_reload_modified(compositor: &mut Compositor, doc_id: DocumentId, path_
                     };
 
                     let scrolloff = cx.editor.config().scrolloff;
+                    let trust_full = cx
+                        .editor
+                        .workspace_trust
+                        .query(
+                            &helix_loader::find_workspace().0,
+                            helix_loader::workspace_trust::TrustQuery::Git,
+                        )
+                        .is_trusted();
                     let doc = doc_mut!(cx.editor, &doc_id);
                     let view = view_mut!(cx.editor, target_view_id);
-                    match doc.reload(view, &cx.editor.diff_providers) {
+                    match doc.reload(view, &cx.editor.diff_providers, trust_full) {
                         Ok(_) => {
                             view.ensure_cursor_in_view(doc, scrolloff);
                             cx.editor.set_status(format!("{path_str} reloaded"));

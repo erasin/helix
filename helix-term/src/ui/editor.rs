@@ -32,7 +32,7 @@ use helix_view::{
     icons::ICONS,
     input::{KeyEvent, MouseButton, MouseEvent, MouseEventKind},
     keyboard::{KeyCode, KeyModifiers},
-    Document, Editor, Theme, View,
+    Document, Editor, Theme, View, ViewId,
 };
 use std::{mem::take, num::NonZeroUsize, ops, path::PathBuf, rc::Rc};
 
@@ -1253,7 +1253,7 @@ impl EditorView {
                         changes,
                     });
                     on_next_key = placeholder.then_some(Box::new(|cx, key| {
-                        if let Some(c) = key.char() {
+                        if let Some(c) = key.unmodified_char() {
                             let (view, doc) = current!(cx.editor);
                             if let Some(snippet) = &doc.active_snippet {
                                 doc.apply(&snippet.delete_placeholder(doc.text()), view.id);
@@ -1271,11 +1271,29 @@ impl EditorView {
         on_next_key
     }
 
+    fn focus_view(&mut self, editor: &mut Editor, view_id: ViewId) {
+        // Clear the completion first: `focus` commits the old view's changes, which
+        // invalidates the completion's savepoint.
+        if editor.tree.focus != view_id {
+            self.clear_completion(editor);
+        }
+        editor.focus(view_id);
+    }
+
     pub fn handle_idle_timeout(&mut self, cx: &mut commands::Context) -> EventResult {
         commands::compute_inlay_hints_for_all_views(cx.editor, cx.jobs);
 
         EventResult::Ignored(None)
     }
+}
+
+/// Whether the focused doc's workspace is in restricted mode and running `trust` would
+/// change something visible at the workspace level.
+fn workspace_trust_indicator_visible(editor: &Editor) -> bool {
+    let (_, doc) = helix_view::current_ref!(editor);
+    editor
+        .workspace_trust
+        .restricted_for_doc(doc.workspace_root(), doc.servers_to_load())
 }
 
 impl EditorView {
@@ -1306,6 +1324,13 @@ impl EditorView {
     ) -> EventResult {
         if event.kind != MouseEventKind::Moved {
             self.handle_non_key_input(cxt)
+        }
+        if matches!(
+            event.kind,
+            MouseEventKind::Down(MouseButton::Left)
+                | MouseEventKind::Up(MouseButton::Right | MouseButton::Middle)
+        ) {
+            self.clear_completion(cxt.editor);
         }
 
         let config = cxt.editor.config();
@@ -1341,9 +1366,8 @@ impl EditorView {
                 let editor = &mut cxt.editor;
 
                 if let Some((pos, view_id)) = pos_and_view(editor, row, column, true) {
-                    editor.focus(view_id);
+                    self.focus_view(editor, view_id);
 
-                    let prev_view_id = view!(editor).id;
                     let doc = doc_mut!(editor, &view!(editor, view_id).doc);
 
                     if modifiers == KeyModifiers::ALT {
@@ -1362,17 +1386,13 @@ impl EditorView {
                         doc.set_selection(view_id, Selection::point(pos));
                     }
 
-                    if view_id != prev_view_id {
-                        self.clear_completion(editor);
-                    }
-
                     editor.ensure_cursor_in_view(view_id);
 
                     return EventResult::Consumed(None);
                 }
 
                 if let Some((coords, view_id)) = gutter_coords_and_view(editor, row, column) {
-                    editor.focus(view_id);
+                    self.focus_view(editor, view_id);
 
                     let (view, doc) = current!(cxt.editor);
 
@@ -1465,7 +1485,7 @@ impl EditorView {
 
             MouseEventKind::Up(MouseButton::Right) => {
                 if let Some((pos, view_id)) = gutter_coords_and_view(cxt.editor, row, column) {
-                    cxt.editor.focus(view_id);
+                    self.focus_view(cxt.editor, view_id);
 
                     if let Some((pos, _)) = pos_and_view(cxt.editor, row, column, true) {
                         doc_mut!(cxt.editor).set_selection(view_id, Selection::point(pos));
@@ -1508,7 +1528,7 @@ impl EditorView {
                 if let Some((pos, view_id)) = pos_and_view(editor, row, column, true) {
                     let doc = doc_mut!(editor, &view!(editor, view_id).doc);
                     doc.set_selection(view_id, Selection::point(pos));
-                    cxt.editor.focus(view_id);
+                    self.focus_view(cxt.editor, view_id);
 
                     commands::paste(
                         cxt.editor,
@@ -1708,6 +1728,7 @@ impl Component for EditorView {
                         force: false,
                         write_scratch: false,
                         auto_format: false,
+                        code_actions: false,
                     };
                     if let Err(e) = commands::typed::write_all_impl(context, options) {
                         context.editor.set_error(format!("{}", e));
@@ -1829,13 +1850,30 @@ impl Component for EditorView {
             } else {
                 0
             };
+            let restricted = workspace_trust_indicator_visible(cx.editor);
+            let trust_width = if restricted { 3 } else { 0 };
             surface.set_string(
-                area.x + area.width.saturating_sub(key_width + macro_width),
+                area.x
+                    + area
+                        .width
+                        .saturating_sub(key_width + macro_width + trust_width),
                 area.y + area.height.saturating_sub(commandline_msg_pos),
                 disp.get(disp.len().saturating_sub(key_width as usize)..)
                     .unwrap_or(&disp),
                 style,
             );
+            if restricted {
+                let style = style
+                    .fg(helix_view::graphics::Color::Yellow)
+                    .add_modifier(Modifier::BOLD);
+                surface.set_string(
+                    area.x
+                        .saturating_add(area.width.saturating_sub(3 + macro_width)),
+                    area.y + area.height.saturating_sub(commandline_msg_pos),
+                    "[⚠]",
+                    style,
+                );
+            }
             if let Some((reg, _)) = cx.editor.macro_recording {
                 let disp = format!("[{}]", reg);
                 let style = style

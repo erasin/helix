@@ -27,6 +27,9 @@ pub struct BlameEvent {
     /// If this field is set, when we obtain the blame for the file we will
     /// show blame for this line in the status line
     pub line: Option<u32>,
+    /// Whether the workspace is trusted enough for git to honor repository-local
+    /// configuration (`Trust::Full` instead of `Trust::Reduced`).
+    pub trust_full: bool,
 }
 
 #[derive(Debug)]
@@ -47,6 +50,7 @@ pub struct Handlers {
     pub word_index: word_index::Handler,
     pub pull_diagnostics: Sender<lsp::PullDiagnosticsEvent>,
     pub pull_all_documents_diagnostics: Sender<lsp::PullAllDocumentsDiagnosticsEvent>,
+    pub code_action_hint: Sender<lsp::CodeActionHintEvent>,
 }
 
 impl Handlers {

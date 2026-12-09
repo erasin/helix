@@ -29,10 +29,11 @@ async fn insert_basic() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn insert_whitespace() -> anyhow::Result<()> {
     for pair in DEFAULT_PAIRS {
+        // Typing a space inside a pair does not add a second one.
         test((
             format!("{}#[|{}]#", pair.0, pair.1),
             "i ",
-            format!("{} #[| ]#{}", pair.0, pair.1),
+            format!("{} #[|{}]#", pair.0, pair.1),
         ))
         .await?;
     }
@@ -43,6 +44,7 @@ async fn insert_whitespace() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn insert_whitespace_multi() -> anyhow::Result<()> {
     for pair in differing_pairs() {
+        // Typing a space inside a pair does not add a second one.
         test((
             format!(
                 indoc! {"\
@@ -57,9 +59,9 @@ async fn insert_whitespace_multi() -> anyhow::Result<()> {
             "i ",
             format!(
                 indoc! {"\
-                    {open} #[| ]#{close}
+                    {open} #[|{close}]#
                     {open} #(|{open})#{close}{close}
-                    {open}{open} #(| {close}{close})#
+                    {open}{open} #(|{close}{close})#
                     foo #(|\n)#
                 "},
                 open = pair.0,
@@ -89,9 +91,9 @@ async fn append_whitespace_multi() -> anyhow::Result<()> {
             "a ",
             format!(
                 indoc! {"\
-                    #[{open}  |]#{close}
+                    #[{open} {close}|]#
                     #({open} {open}|)#{close}{close}
-                    #({open}{open}  |)#{close}{close}
+                    #({open}{open} {close}|)#{close}
                     #(foo \n|)#
                 "},
                 open = pair.0,
@@ -1423,4 +1425,9 @@ async fn delete_append_inside_nested_pair_multi() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_pair_keeps_overlapping_selection() -> anyhow::Result<()> {
+    test(("(#[|)]##(abc|)#\n", "i<backspace><esc>", "#[|abc]#\n")).await
 }

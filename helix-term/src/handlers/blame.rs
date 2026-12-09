@@ -34,7 +34,7 @@ impl helix_event::AsyncHook for BlameHandler {
     ) -> Option<tokio::time::Instant> {
         self.doc_id = event.doc_id;
         self.show_blame_for_line_in_statusline = event.line;
-        self.file_blame = Some(FileBlame::try_new(event.path));
+        self.file_blame = Some(FileBlame::try_new(event.path, event.trust_full));
         Some(Instant::now() + Duration::from_millis(50))
     }
 
@@ -67,12 +67,21 @@ pub(super) fn register_hooks(handlers: &Handlers) {
     let tx = handlers.blame.clone();
     register_hook!(move |event: &mut DocumentDidOpen<'_>| {
         if event.editor.config().inline_blame.auto_fetch {
+            let trust_full = event
+                .editor
+                .workspace_trust
+                .query(
+                    &helix_loader::find_workspace_in(event.path).0,
+                    helix_loader::workspace_trust::TrustQuery::Git,
+                )
+                .is_trusted();
             helix_event::send_blocking(
                 &tx,
                 BlameEvent {
                     path: event.path.to_path_buf(),
                     doc_id: event.doc,
                     line: None,
+                    trust_full,
                 },
             );
         }
@@ -88,12 +97,21 @@ pub(super) fn register_hooks(handlers: &Handlers) {
             // outdated blame
             for doc in event.editor.documents() {
                 if let Some(path) = doc.path() {
+                    let trust_full = event
+                        .editor
+                        .workspace_trust
+                        .query(
+                            doc.workspace_root(),
+                            helix_loader::workspace_trust::TrustQuery::Git,
+                        )
+                        .is_trusted();
                     helix_event::send_blocking(
                         &tx,
                         BlameEvent {
                             path: path.to_path_buf(),
                             doc_id: doc.id(),
                             line: None,
+                            trust_full,
                         },
                     );
                 }
